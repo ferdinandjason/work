@@ -168,12 +168,22 @@ func (c *context) retryDeadJob(rw http.ResponseWriter, r *http.Request) {
 	render(rw, map[string]string{"status": "ok"}, err)
 }
 
-func (c *context) deleteAllDeadJobs(rw http.ResponseWriter, _ *http.Request) {
+func (c *context) deleteAllDeadJobs(rw http.ResponseWriter, r *http.Request) {
+	if jobName := r.URL.Query().Get("job_name"); jobName != "" {
+		deleted, err := c.client.DeleteAllDeadJobsByJobName(jobName)
+		render(rw, map[string]any{"status": "ok", "deleted": deleted, "job_name": jobName}, err)
+		return
+	}
 	err := c.client.DeleteAllDeadJobs()
 	render(rw, map[string]string{"status": "ok"}, err)
 }
 
-func (c *context) retryAllDeadJobs(rw http.ResponseWriter, _ *http.Request) {
+func (c *context) retryAllDeadJobs(rw http.ResponseWriter, r *http.Request) {
+	if jobName := r.URL.Query().Get("job_name"); jobName != "" {
+		retried, err := c.client.RetryAllDeadJobsByJobName(jobName)
+		render(rw, map[string]any{"status": "ok", "retried": retried, "job_name": jobName}, err)
+		return
+	}
 	err := c.client.RetryAllDeadJobs()
 	render(rw, map[string]string{"status": "ok"}, err)
 }

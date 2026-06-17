@@ -484,6 +484,158 @@ func (c *Client) DeleteAllDeadJobs() error {
 	return nil
 }
 
+// DeadJobsBulkByJobNameCap caps dead jobs scanned by DeleteAllDeadJobsByJobName and
+// RetryAllDeadJobsByJobName.
+const DeadJobsBulkByJobNameCap = 1_000_000
+
+// DeleteAllDeadJobsByJobName deletes every dead job whose Name equals jobName and returns
+// the number deleted.
+func (c *Client) DeleteAllDeadJobsByJobName(jobName string) (int64, error) {
+	if jobName == "" {
+		return 0, fmt.Errorf("job name must be provided")
+	}
+
+	conn := c.pool.Get()
+	defer conn.Close()
+
+	key := redisKeyDead(c.namespace)
+	const chunk = 200
+
+	var toDelete []string
+	for offset := int64(0); offset < DeadJobsBulkByJobNameCap; offset += chunk {
+		members, err := redis.Strings(conn.Do("ZRANGEBYSCORE", key, "-inf", "+inf", "LIMIT", offset, chunk))
+		if err != nil {
+			logError("client.delete_all_dead_jobs_by_job_name.zrangebyscore", err)
+			return 0, err
+		}
+		if len(members) == 0 {
+			break
+		}
+		for _, raw := range members {
+			job, err := newJob([]byte(raw), nil, nil)
+			if err != nil {
+				logError("client.delete_all_dead_jobs_by_job_name.new_job", err)
+				continue
+			}
+			if job.Name == jobName {
+				toDelete = append(toDelete, raw)
+			}
+		}
+		if int64(len(members)) < chunk {
+			break
+		}
+	}
+
+	var deleted int64
+	for i := 0; i < len(toDelete); i += chunk {
+		end := i + chunk
+		if end > len(toDelete) {
+			end = len(toDelete)
+		}
+		args := make([]any, 0, end-i+1)
+		args = append(args, key)
+		for _, raw := range toDelete[i:end] {
+			args = append(args, raw)
+		}
+		n, err := redis.Int64(conn.Do("ZREM", args...))
+		if err != nil {
+			logError("client.delete_all_dead_jobs_by_job_name.zrem", err)
+			return deleted, err
+		}
+		deleted += n
+	}
+	return deleted, nil
+}
+
+// RetryAllDeadJobsByJobName re-enqueues every dead job whose Name equals jobName onto the
+// normal work queue and returns the number requeued.
+func (c *Client) RetryAllDeadJobsByJobName(jobName string) (int64, error) {
+	if jobName == "" {
+		return 0, fmt.Errorf("job name must be provided")
+	}
+
+	// Reuse the existing single-dead requeue Lua script per match.
+	queues, err := c.Queues()
+	if err != nil {
+		logError("client.retry_all_dead_jobs_by_job_name.queues", err)
+		return 0, err
+	}
+	jobNames := make([]string, 0, len(queues)+1)
+	seen := make(map[string]struct{}, len(queues)+1)
+	for _, q := range queues {
+		jobNames = append(jobNames, q.JobName)
+		seen[q.JobName] = struct{}{}
+	}
+	if _, ok := seen[jobName]; !ok {
+		jobNames = append(jobNames, jobName)
+	}
+
+	conn := c.pool.Get()
+	defer conn.Close()
+
+	key := redisKeyDead(c.namespace)
+	const chunk = 200
+
+	var matches []jobScore
+	for offset := int64(0); offset < DeadJobsBulkByJobNameCap; offset += chunk {
+		values, err := redis.Values(conn.Do("ZRANGEBYSCORE", key, "-inf", "+inf", "WITHSCORES", "LIMIT", offset, chunk))
+		if err != nil {
+			logError("client.retry_all_dead_jobs_by_job_name.zrangebyscore", err)
+			return 0, err
+		}
+		if len(values) == 0 {
+			break
+		}
+		var batch []jobScore
+		if err := redis.ScanSlice(values, &batch); err != nil {
+			logError("client.retry_all_dead_jobs_by_job_name.scan_slice", err)
+			return 0, err
+		}
+		for _, jws := range batch {
+			job, err := newJob(jws.JobBytes, nil, nil)
+			if err != nil {
+				logError("client.retry_all_dead_jobs_by_job_name.new_job", err)
+				continue
+			}
+			if job.Name == jobName {
+				matches = append(matches, jws)
+			}
+		}
+		if int64(len(batch)) < chunk {
+			break
+		}
+	}
+
+	script := redis.NewScript(len(jobNames)+1, redisLuaRequeueSingleDeadCmd)
+	var retried int64
+	for _, jws := range matches {
+		job, err := newJob(jws.JobBytes, nil, nil)
+		if err != nil {
+			logError("client.retry_all_dead_jobs_by_job_name.new_job", err)
+			continue
+		}
+
+		args := make([]any, 0, len(jobNames)+1+3)
+		args = append(args, key)
+		for _, jn := range jobNames {
+			args = append(args, redisKeyJobs(c.namespace, jn))
+		}
+		args = append(args, redisKeyJobsPrefix(c.namespace))
+		args = append(args, nowEpochSeconds())
+		args = append(args, jws.Score)
+		args = append(args, job.ID)
+
+		cnt, err := redis.Int64(script.Do(conn, args...))
+		if err != nil {
+			logError("client.retry_all_dead_jobs_by_job_name.do", err)
+			return retried, err
+		}
+		retried += cnt
+	}
+
+	return retried, nil
+}
+
 // DeleteScheduledJob deletes a job in the scheduled queue.
 func (c *Client) DeleteScheduledJob(scheduledFor int64, jobID string) error {
 	ok, jobBytes, err := c.deleteZsetJob(redisKeyScheduled(c.namespace), scheduledFor, jobID)
